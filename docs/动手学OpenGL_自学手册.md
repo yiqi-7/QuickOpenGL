@@ -380,6 +380,250 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 04_interacti
 
 ---
 
+## 7. 综合理解：从“能显示”到“知道为什么能显示”
+
+前 6 课已经覆盖了一个最小的现代 OpenGL 项目，但如果只记住函数调用顺序，遇到黑屏、Shader 报错、纹理错位或窗口变形时仍然很难定位问题。本节把这些代码放进同一套模型中。建议每完成一课，都用自己的话回答本节对应的问题；回答不出来时，回到代码和附录，而不是继续堆功能。
+
+### 7.1 先建立四个角色的边界
+
+一个 OpenGL C++ 程序至少包含四个角色：
+
+| 角色 | 负责什么 | 在本项目中的对象 |
+|---|---|---|
+| C++ 应用程序 | 组织流程、保存状态、读取文件、提交命令 | `main()`、纹理加载函数、输入状态 |
+| GLFW | 创建窗口、创建 OpenGL Context、接收窗口和输入事件 | `GLFWwindow*`、回调、`glfwPollEvents()` |
+| GLAD | 在 Context 创建后加载 OpenGL 函数入口 | `gladLoadGL()` |
+| OpenGL 驱动/GPU | 执行 Shader、处理顶点和片段、写入 framebuffer | VAO、VBO、纹理、深度测试、Shader Program |
+
+GLM 也需要单独理解：它只是 C++ 端的数学库，负责在 CPU 上构造向量和矩阵；`glm::mat4` 不会自动上传到 GPU，必须通过 `glUniformMatrix4fv()` 发送给当前 Program。
+
+窗口和 Context 不是同一个概念。窗口是操作系统层面的可见对象，Context 保存 OpenGL 状态、资源和当前绘制目标。`glfwMakeContextCurrent(window)` 之后，当前线程的 OpenGL 调用才知道作用于哪个 Context；GLAD 也必须在 Context 创建之后加载。
+
+### 7.2 OpenGL 是状态机：先绑定，再操作
+
+OpenGL 的很多函数没有把对象作为普通 C++ 参数传入，而是操作某个“当前绑定对象”。例如：
+
+```cpp
+glBindBuffer(GL_ARRAY_BUFFER, vbo);
+glBufferData(GL_ARRAY_BUFFER, size, data, GL_STATIC_DRAW);
+```
+
+第二行不是向任意 VBO 写数据，而是向当前绑定在 `GL_ARRAY_BUFFER` 目标上的 VBO 写数据。纹理、VAO、Program 也有类似规则。读代码时要养成一个习惯：每看到一次 `glBufferData()`、`glVertexAttribPointer()`、`glTexParameteri()` 或 `glUniform...()`，先向上寻找它依赖的当前状态。
+
+本项目最需要记住的状态关系如下：
+
+| 调用 | 依赖的当前状态 | 作用范围 |
+|---|---|---|
+| `glBufferData(GL_ARRAY_BUFFER, ...)` | 当前 `GL_ARRAY_BUFFER` | 修改当前 VBO 的存储 |
+| `glVertexAttribPointer(...)` | 当前 VAO 和当前 VBO | 把属性位置映射到 VBO 的布局 |
+| `glEnableVertexAttribArray(0)` | 当前 VAO | 启用 VAO 中的属性 0 |
+| `glUseProgram(program)` | 当前 Program | 决定后续绘制使用的 Shader |
+| `glUniformMatrix4fv(...)` | 当前 Program | 修改该 Program 的 uniform |
+| `glTexParameteri(GL_TEXTURE_2D, ...)` | 当前 `GL_TEXTURE_2D` | 修改当前纹理的采样参数 |
+| `glUniform1i(location, 0)` | 当前 Program | 告诉 sampler 使用纹理单元 0 |
+
+因此，`VAO` 不是顶点数据本身，`VBO` 也不是 Shader 的输入变量。VBO 保存字节，VAO 保存“如何读取这些字节”的配置，Shader 的 `layout(location = 0)` 再把这套配置接到 `aPos` 上。三者缺一不可。
+
+### 7.3 一次绘制到底经过哪些阶段
+
+本项目的 `glDrawArrays(GL_TRIANGLES, 0, count)` 会启动一条固定顺序的 GPU 流程：
+
+```text
+VBO 中的顶点字节
+  ↓  VAO 按 stride/offset 拆成顶点属性
+Vertex Shader：逐顶点执行，写 gl_Position 和其他输出
+  ↓
+图元装配与裁剪：按 GL_TRIANGLES 组成三角形，去掉视锥体外部分
+  ↓
+光栅化：把三角形覆盖范围转换成片段，并插值 UV 等输出
+  ↓
+Fragment Shader：逐片段计算颜色
+  ↓
+深度、模板、混合等测试
+  ↓
+Framebuffer：写入颜色和深度
+```
+
+“片段”不一定等于最终屏幕上的一个像素。它是光栅化阶段为某个像素位置生成的候选结果，之后还要经过深度测试、裁剪、混合等操作，才可能写入 framebuffer。这样就能理解两个常见现象：Fragment Shader 输出了颜色但画面仍然看不到，可能是片段被深度测试丢弃；顶点 Shader 没有正确写 `gl_Position`，后续阶段则没有有效的可见三角形。
+
+### 7.4 坐标变换要追踪到透视除法
+
+在 `02_cube.cpp` 中，一个立方体顶点经历以下变化：
+
+```text
+局部坐标 Model
+  -- model --> 世界坐标 World
+  -- view --> 观察坐标 View/Eye
+  -- projection --> 裁剪坐标 Clip
+  -- 除以 w --> 标准化设备坐标 NDC
+  -- glViewport --> 屏幕坐标
+```
+
+`MVP = Projection * View * Model` 的右侧 `Model` 最先作用于顶点。Vertex Shader 写入的 `gl_Position` 是裁剪坐标，不是最终屏幕像素坐标。OpenGL 随后会自动执行透视除法：
+
+```text
+NDC.x = Clip.x / Clip.w
+NDC.y = Clip.y / Clip.w
+NDC.z = Clip.z / Clip.w
+```
+
+透视投影会让远处顶点拥有不同的 `w`，除法后远处物体显得更小。`vec4(aPos, 1.0)` 中的 `w=1` 表示位置；方向向量通常使用 `w=0`，因为平移不应影响方向。这个区别会在后续光照课程中再次出现。
+
+窗口变化时要同时考虑两个尺寸：窗口逻辑尺寸和 framebuffer 像素尺寸。高 DPI 屏幕上二者可能不同，所以 viewport 和投影宽高比应使用 `glfwGetFramebufferSize()` 返回的像素尺寸。若只更新 viewport 而不更新 `aspect`，画面可能拉伸；若只更新 `aspect` 而不更新 viewport，绘制区域可能不覆盖整个 framebuffer。
+
+### 7.5 深度测试的三个必要条件
+
+立方体正确遮挡依赖三个条件：
+
+1. Context 有深度缓冲。GLFW 创建窗口时通常会提供默认深度缓冲。
+2. 使用 `glEnable(GL_DEPTH_TEST)` 打开深度测试。
+3. 每帧使用 `glClear(GL_DEPTH_BUFFER_BIT)` 清除上一帧深度。
+
+默认深度函数通常是 `GL_LESS`：新片段的深度小于当前深度时才通过。深度值不是简单的世界坐标 z，而是经过投影、透视除法和深度范围映射后的值。近裁剪面设置得过小、远裁剪面设置得过大，会让深度精度更多地集中在近处，远处容易出现闪烁，这就是常说的 z-fighting 风险。
+
+诊断深度问题时按这个顺序做实验：
+
+```cpp
+// 暂时关闭深度测试：如果画面变化，说明遮挡链路确实参与了结果。
+glDisable(GL_DEPTH_TEST);
+
+// 暂时只清颜色：如果出现上一帧残影，说明忘记清深度或颜色缓冲。
+glClear(GL_COLOR_BUFFER_BIT);
+```
+
+实验完成后要恢复原状态。不要把“关闭深度测试”当成修复方案，它只适合帮助判断问题来自哪里。
+
+### 7.6 Shader 错误要区分编译、链接和运行结果
+
+Shader 问题至少分三层：
+
+| 层次 | 检查内容 | 典型错误 |
+|---|---|---|
+| C++ 编译 | C++ 语法和类型 | `createProgram` 未声明、缺少 `<cmath>` |
+| Shader 编译 | 单个 GLSL 阶段语法 | `#version` 错误、`mat` 应写成 `mat4` |
+| Program 链接 | 阶段之间接口和类型 | Vertex Shader 输出与 Fragment Shader 输入不匹配 |
+| 绘制结果 | 运行时状态和数据 | 黑屏、纹理错位、物体消失 |
+
+OpenGL 3.3 Core 对应 GLSL 3.30，因此当前 Shader 应写：
+
+```glsl
+#version 330 core
+```
+
+编译 Vertex Shader 时必须传 `GL_VERTEX_SHADER`，编译 Fragment Shader 时必须传 `GL_FRAGMENT_SHADER`。编译成功后仍必须检查 `GL_LINK_STATUS`。如果 `glGetUniformLocation()` 返回 `-1`，先确认 uniform 名称拼写正确，并确认它没有被 Shader 优化掉；不要把 `-1` 当作有效位置上传。
+
+排查 Shader 时，先缩小问题范围：让 Vertex Shader 只写固定位置，让 Fragment Shader 只输出固定颜色；确认三角形出现后，再逐步加入矩阵、纹理和输入。每次只恢复一个变量，才能知道是哪一层引入了问题。
+
+### 7.7 纹理不是“图片文件”，而是采样状态加像素存储
+
+`assets/checker.ppm` 是磁盘上的文件；`Image` 是 CPU 内存中的像素；`GLuint texture` 是 GPU 纹理对象句柄；`sampler2D` 是 Shader 中用于采样的接口。它们不是同一个东西，完整链路是：
+
+```text
+PPM 文件
+  → loadPpmP3()
+CPU RGB 字节
+  → glTexImage2D()
+GPU 纹理对象
+  → 纹理单元 0
+sampler2D uTexture
+  → texture(uTexture, TexCoord)
+片段颜色
+```
+
+纹理对象和纹理单元也要区分。`glActiveTexture(GL_TEXTURE0)` 选择槽位，`glBindTexture(GL_TEXTURE_2D, texture)` 把对象放进槽位，`glUniform1i(textureLocation, 0)` 告诉 Shader 去读取槽位 0。Sampler uniform 保存的是单元编号，不是纹理对象句柄。
+
+纹理错位时依次检查：
+
+1. `xyzuv` 是否确实每顶点 5 个 `float`。
+2. position 的 stride 是否为 `5 * sizeof(float)`，offset 是否为 0。
+3. UV 的 stride 是否同样为 5 个 `float`，offset 是否为 `3 * sizeof(float)`。
+4. 顶点 Shader 的 location 是否与 VAO 一致。
+5. Fragment Shader 是否声明了 `in vec2 TexCoord` 和 `uniform sampler2D`。
+6. 纹理是否绑定到了 Shader 使用的纹理单元。
+7. PPM 的宽度、高度、最大分量值和 RGB 数量是否匹配。
+
+初学阶段使用 P3 PPM 是为了看清“读取数字并上传像素”的过程；实际项目应使用成熟图片库，并关注通道顺序、行方向、透明度和 `GL_UNPACK_ALIGNMENT` 等问题。
+
+### 7.8 输入回调与主循环各自负责什么
+
+回调适合接收离散事件和记录原始输入：左键按下、鼠标移动、滚轮滚动、窗口尺寸变化。主循环适合处理每帧状态：ESC 是否按下、自动旋转是否开启、根据 `deltaTime` 更新相机。
+
+不要在鼠标回调中直接重建所有矩阵，也不要用“每帧加一个固定角度”实现动画。固定角度会让不同帧率的速度不同，正确方式是：
+
+```cpp
+const float deltaTime = currentTime - previousTime;
+yaw += angularSpeed * deltaTime;
+```
+
+`F` 和 `R` 这种切换键需要做按键边沿检测：记录上一帧是否按下，只有从“未按下”变为“按下”时切换一次。ESC 这种退出键则可以在按下期间持续设置 `glfwSetWindowShouldClose()`。
+
+### 7.9 资源生命周期和代码结构
+
+当前附录把所有内容写在一个 `.cpp` 中，是为了让初学者看到完整链路。继续扩展时应按职责拆分：
+
+```text
+窗口/Context 初始化
+  → Shader 编译器和 Program
+  → 网格或 VAO/VBO
+  → 图片加载和纹理
+  → 相机与输入
+  → 每帧更新
+  → 每帧绘制
+  → 逆序释放
+```
+
+GPU 对象通常由整数句柄表示，但句柄不是 C++ 的所有权对象。`glGen*()` 创建资源，`glDelete*()` 释放资源；Program 链接后可以删除临时 Shader，Context 销毁后其资源也会失效。后续写 RAII 封装时，应让每个封装类型明确“谁创建、谁释放、能否移动、是否允许复制”。
+
+### 7.10 每课的综合练习
+
+完成基本验收后，再做下面的实验。每次实验先记录预期现象，再修改一处，最后恢复或保留结果。
+
+| 课程 | 实验 | 你应观察到什么 |
+|---|---|---|
+| 00 | 请求 3.3 改成 3.0，打印版本和 Renderer | Context 可能创建失败或版本不同，理解请求版本不是保证版本 |
+| 01 | 把 `#version 330 core` 改错，观察 Shader Info Log | C++ 仍可能编译成功，但运行时 Shader 编译失败 |
+| 01 | 把 `GL_FRAGMENT_SHADER` 写成 `GL_VERTEX_SHADER` | 单个 Shader 可能编译失败或 Program 链接失败 |
+| 01 | 改 stride 或关闭属性 0 | 三角形消失或顶点位置异常 |
+| 02 | 注释 `glEnable(GL_DEPTH_TEST)` 或不清深度缓冲 | 立方体前后遮挡错误或出现残影 |
+| 02 | 改 near/far plane 和 field of view | 观察裁剪、透视强度和深度精度变化 |
+| 03 | 修改 wrap/filter 和 UV 范围 | 观察重复、边缘夹取、放大模糊和缩小闪烁 |
+| 03 | 故意把 UV offset 写错 | 认识 stride、offset 与纹理错位的因果关系 |
+| 04 | 关闭帧时间修正，改变窗口拖动或负载 | 观察自动旋转速度对帧率的依赖 |
+| 04 | 记录回调产生的 yaw/pitch/distance | 理解事件输入如何变成相机状态 |
+
+每个实验完成后，都应该能回答“哪一个 OpenGL 状态或数据布局导致了这个现象”。这比只记住修复代码更重要。
+
+### 7.11 从本项目继续学习的路线
+
+建议按下面的依赖关系继续，而不是直接跳到模型加载：
+
+1. **索引绘制：** 使用 EBO 和 `glDrawElements()`，理解 VAO 如何保存索引缓冲。
+2. **颜色与插值：** 为顶点增加颜色属性，观察 Rasterizer 如何插值到 Fragment Shader。
+3. **光照基础：** 加入法线、法线矩阵、方向光和 Phong/Blinn-Phong 光照。
+4. **相机完善：** 从轨道相机扩展到自由飞行相机，区分世界上方向、相机前方向和右方向。
+5. **透明与混合：** 学习 `glEnable(GL_BLEND)`、深度写入和透明物体排序。
+6. **帧缓冲：** 使用离屏 framebuffer 做后处理和拾取。
+7. **资源系统：** 使用 stb_image、Assimp 和 RAII 封装 Shader、Texture、Mesh。
+8. **现代渲染：** 阴影、HDR、法线贴图、PBR 和 GPU 性能分析。
+
+达到第 3、4 步后，才能比较稳地阅读更复杂的引擎或模型加载代码；否则容易把“模型数据问题、坐标变换问题、纹理问题、光照问题”混在一起。
+
+### 7.12 推荐资料
+
+下面资料分别适合查 API、学教程和补数学。在线资料的版本可能更新，阅读时优先看与 OpenGL 3.3 Core 相符的章节。
+
+- [Khronos OpenGL Wiki：Rendering Pipeline Overview](https://wikis.khronos.org/opengl/Rendering_Pipeline_Overview)：查渲染阶段和 OpenGL 术语。
+- [Khronos OpenGL Wiki：Shader Compilation](https://wikis.khronos.org/opengl/Shader_Compilation)：查 Shader 编译、链接和日志。
+- [Khronos OpenGL Wiki：Depth Test](https://wikis.khronos.org/opengl/Depth_Test)：查深度测试状态和比较规则。
+- [LearnOpenGL：Hello Triangle](https://learnopengl.com/Getting-started/Hello-Triangle)：用一个三角形串起 VAO、VBO 和 Shader。
+- [LearnOpenGL：Coordinate Systems](https://learnopengl.com/Getting-started/Coordinate-Systems)：解释坐标空间、裁剪和透视除法。
+- [OpenGL Programming Guide（红宝书，第 9 版）](https://www.opengl-redbook.com/)：适合按 API 和现代 OpenGL 主题查阅；阅读时结合 3.3 Core 的差异。
+- [OpenGL SuperBible（第 7 版）](https://www.openglsuperbible.com/)：适合从完整示例理解对象、状态和程序结构。
+- 《Real-Time Rendering》第 4 版：适合继续学习坐标变换、光照、阴影、可见性和渲染算法。
+- 《Mathematics for 3D Game Programming and Computer Graphics》第 3 版：适合补向量、矩阵、四元数和相机数学。
+
+---
+
 # 附录：完整参考代码
 
 下面的代码是每一课的完整参考实现。练习时先打开对应的 `src/*.cpp` 壳文件，按照正文中的顺序自己写；只有编译错误或逻辑问题无法解决时，再对照对应附录。每段代码都必须放回标题中写明的路径。
